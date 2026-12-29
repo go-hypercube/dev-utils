@@ -29,7 +29,7 @@
 set -euo pipefail
 
 MERGE_METHOD="--squash"
-MAX_JOBS=8
+MAX_JOBS=5
 DELETE_BRANCH="true"
 
 MODE="auto" # auto | skip-review | force

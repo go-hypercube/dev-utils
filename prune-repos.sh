@@ -20,7 +20,7 @@
 #
 set -euo pipefail
 
-MAX_JOBS=8
+MAX_JOBS=5
 
 prune_repo() {
   local repo out=""

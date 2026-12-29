@@ -29,7 +29,7 @@
 #
 set -euo pipefail
 
-MAX_JOBS=8
+MAX_JOBS=5
 BRANCH="${1:-}"
 
 if [[ -z "$BRANCH" ]]; then
