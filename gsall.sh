@@ -6,12 +6,31 @@
 #   ./gsall.sh [--fetch] [root]
 #
 # Options:
-#   --fetch   Refresh and prune remote references before comparing.
+#   --fetch     Refresh and prune remote references in parallel before comparing.
 #   -h, --help  Show this help message.
+#
+# Configuration:
+#   MAX_JOBS    Maximum number of parallel fetch jobs (default: 8).
 #
 # Remote references are cached unless --fetch is used.
 #
 set -u
+
+MAX_JOBS=5
+
+fetch_repo() {
+  local d="$1"
+  local fail_file="$2"
+  local name="${d%/}"
+  name="${name##*/}"
+
+  if ! GIT_TERMINAL_PROMPT=0 git -C "$d" fetch --all --prune --quiet 2>/dev/null; then
+    printf '%s\n' "WARNING: $name: fetch failed; showing cached references." >&2
+    printf '%s\n' "$name" >> "$fail_file"
+  fi
+}
+
+export -f fetch_repo
 
 main() {
   local root="." refresh=0 root_given=0 had_errors=0 arg
@@ -39,14 +58,51 @@ main() {
     return 2
   fi
 
+  shopt -s nullglob
+  local -a subdirs=("$root"/*/)
+  shopt -u nullglob
+
+  # Collect valid git repositories once
+  local -a repos=()
+  local d
+  for d in "${subdirs[@]}"; do
+    [[ -e "${d}.git" ]] || continue
+    git -C "$d" rev-parse --git-dir >/dev/null 2>&1 || continue
+    repos+=("$d")
+  done
+
+  if (( ${#repos[@]} == 0 )); then
+    printf '%s\n' "No git repositories found directly inside: $root"
+    return 0
+  fi
+
+  # Run --fetch in parallel and record any failures in a temp file
+  local -A failed_fetches=()
+  if (( refresh )); then
+    local fail_file
+    fail_file="$(mktemp)"
+    trap 'rm -f "$fail_file"' RETURN
+
+    printf '%s\n' "Refreshing remote references in parallel (max $MAX_JOBS jobs)…" >&2
+    printf '%s\0' "${repos[@]}" |
+      xargs -0 -n 1 -P "$MAX_JOBS" bash -c 'fetch_repo "$2" "$1"' _ "$fail_file"
+
+    local fname
+    while IFS= read -r fname; do
+      [[ -n "$fname" ]] || continue
+      failed_fetches["$fname"]=1
+      had_errors=1
+    done < "$fail_file"
+  fi
+
   # Parallel arrays hold plain text so ANSI colors never affect column widths.
   local -a repo_cells=() local_cells=() remote_cells=() sync_cells=() file_cells=() tones=()
   local -a dirty_names=() dirty_details=()
   local -A used_remote=() attention=()
 
-  local d name branch current status_out local_ref upstream compare_ref counts
+  local name branch current status_out local_ref upstream compare_ref counts
   local remote_ref symbolic label sync_text tone tree_text ref_name
-  local ahead behind repo_count=0 first_row fallback=0 fetch_failed
+  local ahead behind repo_count=${#repos[@]} first_row fallback=0 fetch_failed
 
   local blue='' purple='' green='' yellow='' red='' dim='' bold='' reset=''
   if [[ -t 1 && -z "${NO_COLOR+x}" ]]; then
@@ -55,30 +111,13 @@ main() {
     bold=$'\e[1m' reset=$'\e[0m'
   fi
 
-  if (( refresh )); then
-    printf '%s\n' 'Refreshing remote references…' >&2
-  fi
-
-  shopt -s nullglob
-  local -a subdirs=("$root"/*/)
-  shopt -u nullglob
-
-  for d in "${subdirs[@]}"; do
-    [[ -e "${d}.git" ]] || continue
-    git -C "$d" rev-parse --git-dir >/dev/null 2>&1 || continue
-
+  for d in "${repos[@]}"; do
     name="${d%/}"
     name="${name##*/}"
-    (( repo_count++ ))
     fetch_failed=0
-
-    if (( refresh )); then
-      if ! GIT_TERMINAL_PROMPT=0 git -C "$d" fetch --all --prune --quiet; then
-        printf '%s\n' "WARNING: $name: fetch failed; showing cached references." >&2
-        had_errors=1
-        fetch_failed=1
-        attention["$name"]=1
-      fi
+    if [[ -n "${failed_fetches[$name]+x}" ]]; then
+      fetch_failed=1
+      attention["$name"]=1
     fi
 
     current=$(git -C "$d" branch --show-current)
@@ -194,11 +233,6 @@ main() {
     done < <(git -C "$d" for-each-ref --format='%(refname)%09%(symref)' refs/remotes)
   done
 
-  if (( repo_count == 0 )); then
-    printf '%s\n' "No git repositories found directly inside: $root"
-    return 0
-  fi
-
   printf '\n'
   printf '%s\n' "${bold}REPOSITORIES${reset}  ${repo_count} total · ${#attention[@]} need attention"
   if (( refresh && ! had_errors )); then
@@ -241,16 +275,25 @@ main() {
     (( widths[$widest]--, total-- ))
   done
 
-  # Render borders, header, and rows. Only the header and footer get rules.
-  local line_index more chunk cell_color
+  # Render borders, header, and rows. Rules go above the header, below it,
+  # between repositories, and at the bottom.
+  local line_index more chunk cell_color should_draw_rule padding
   for (( line_index=-1; line_index<=row_count+1; line_index++ )); do
+    should_draw_rule=0
     if (( line_index == -1 || line_index == 1 || line_index == row_count+1 )); then
+      should_draw_rule=1
+    elif (( line_index > 1 && line_index <= row_count )) && [[ -n "${repo_cells[line_index-1]}" ]]; then
+      # First row of a new repository (repository cell is only filled on a repo's first row).
+      should_draw_rule=1
+    fi
+
+    if (( should_draw_rule )); then
       if (( line_index == -1 )); then
         left='┌' joint='┬' right='┐'
-      elif (( line_index == 1 )); then
-        left='├' joint='┼' right='┤'
-      else
+      elif (( line_index == row_count+1 )); then
         left='└' joint='┴' right='┘'
+      else
+        left='├' joint='┼' right='┤'
       fi
       printf '%s%s' "$dim" "$left"
       for (( j=0; j<5; j++ )); do
@@ -283,7 +326,8 @@ main() {
         chunk="${value:0:${widths[$j]}}"
         values[$j]="${value:${widths[$j]}}"
         [[ -n "${values[$j]}" ]] && more=1
-        printf ' %s%-*s%s %s│%s' "${cell_colors[$j]}" "${widths[$j]}" "$chunk" "$reset" "$dim" "$reset"
+        printf -v padding '%*s' $(( widths[j] - ${#chunk} )) ''
+        printf ' %s%s%s%s %s│%s' "${cell_colors[$j]}" "$chunk" "$padding" "$reset" "$dim" "$reset"
       done
       printf '\n'
     done

@@ -63,6 +63,11 @@ cleanup_repo() {
   repo=$(dirname "$1")
   branch="$2"
 
+  # Skip if not a valid git worktree (e.g., bare/corrupt/submodule edge cases)
+  if ! git -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    return 0
+  fi
+
   has_local="false"
   has_remote="false"
 
